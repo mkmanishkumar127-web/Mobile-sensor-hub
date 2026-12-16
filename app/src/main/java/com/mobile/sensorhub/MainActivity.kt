@@ -5,7 +5,10 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.hardware.Sensor
@@ -27,6 +30,7 @@ import android.os.Bundle
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.view.Gravity
+import android.view.View
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -37,7 +41,10 @@ import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import kotlin.concurrent.thread
 import kotlin.math.abs
+import kotlin.math.atan2
 import kotlin.math.log10
+import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.sqrt
 
 class MainActivity : AppCompatActivity(), SensorEventListener, LocationListener {
@@ -52,15 +59,27 @@ class MainActivity : AppCompatActivity(), SensorEventListener, LocationListener 
     private val valueViews = mutableMapOf<String, TextView>()
     private val actionButtons = mutableMapOf<String, Button>()
 
+    private lateinit var compassView: CompassView
+    private lateinit var bubbleLevelView: BubbleLevelView
+    private lateinit var gyroXBar: BarGaugeView
+    private lateinit var gyroYBar: BarGaugeView
+    private lateinit var gyroZBar: BarGaugeView
+    private lateinit var lightBar: BarGaugeView
+    private lateinit var micBar: BarGaugeView
+    private lateinit var batteryBar: BarGaugeView
+    private lateinit var proxBadgeView: TextView
+
     private val accelValues = FloatArray(3)
     private val magnetValues = FloatArray(3)
     private var hasAccel = false
     private var hasMagnet = false
 
+    private var accelSteps = 0
+    private var lastStepMs = 0L
+
     private var audioRecord: AudioRecord? = null
     private var micRunning = false
     private var gpsRunning = false
-
     private val permRequestCode = 101
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -86,10 +105,10 @@ class MainActivity : AppCompatActivity(), SensorEventListener, LocationListener 
             setTypeface(null, Typeface.BOLD)
         }
         val subtitle = TextView(this).apply {
-            text = "Har sensor apne asli naam, kaam aur Android security permissions ke saath"
+            text = "Live visual gauges, descriptions & Android permissions"
             textSize = 13f
             setTextColor(Color.parseColor("#94A3B8"))
-            setPadding(0, 6, 0, 24)
+            setPadding(0, 6, 0, 20)
         }
 
         val permBtn = Button(this).apply {
@@ -106,41 +125,60 @@ class MainActivity : AppCompatActivity(), SensorEventListener, LocationListener 
         container.addView(subtitle)
         container.addView(permBtn)
 
+        compassView = CompassView(this)
         addSensorCard(
             container, "compass", "Compass (Magnetometer)",
-            "Kaam: Earth ke magnetic field se sahi disha (North, South, East, West) aur degree angle batata hai.",
-            "Start Compass"
+            "Kaam: Earth ke magnetic field se sahi disha (N, S, E, W) aur degree angle dikhata hai.",
+            "Start Compass", compassView, 420
         ) { toggleHardwareSensor("compass", Sensor.TYPE_MAGNETIC_FIELD, Sensor.TYPE_ACCELEROMETER) }
 
+        bubbleLevelView = BubbleLevelView(this)
         addSensorCard(
             container, "level", "Spirit Level & Tilt (Accelerometer)",
-            "Kaam: Surface seedhi (flat) hai ya tedhi, aur phone ka X/Y/Z tilt angle check karta hai.",
-            "Start Level"
+            "Kaam: Surface seedhi (flat) hai ya tedhi, live bubble level se check karta hai.",
+            "Start Level", bubbleLevelView, 340
         ) { toggleHardwareSensor("level", Sensor.TYPE_ACCELEROMETER) }
 
+        val gyroPanel = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        gyroXBar = BarGaugeView(this, "#A78BFA")
+        gyroYBar = BarGaugeView(this, "#38BDF8")
+        gyroZBar = BarGaugeView(this, "#34D399")
+        gyroPanel.addView(makeBarRow("X-Axis Spin", gyroXBar))
+        gyroPanel.addView(makeBarRow("Y-Axis Spin", gyroYBar))
+        gyroPanel.addView(makeBarRow("Z-Axis Spin", gyroZBar))
         addSensorCard(
             container, "gyro", "Gyroscope (3-Axis Rotation)",
             "Kaam: Phone ke 3D ghumne (spin/rotation) ki speed measure karta hai.",
-            "Start Gyro"
+            "Start Gyro", gyroPanel
         ) { toggleHardwareSensor("gyro", Sensor.TYPE_GYROSCOPE) }
 
         addSensorCard(
+            container, "pedometer", "Pedometer (Step Counter)",
+            "Kaam: Chalne par aapke kadam (steps) aur motion G-force count karta hai.",
+            "Start Steps"
+        ) { toggleHardwareSensor("pedometer", Sensor.TYPE_STEP_COUNTER, Sensor.TYPE_ACCELEROMETER) }
+
+        proxBadgeView = TextView(this).apply {
+            text = "FAR"
+            textSize = 16f
+            gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+            setTypeface(null, Typeface.BOLD)
+            background = pillDrawable("#1E293B")
+            setPadding(24, 28, 24, 28)
+        }
+        addSensorCard(
             container, "proximity", "Proximity Sensor (Near / Far)",
             "Kaam: Call ke dauran kaan ke paas aane par screen auto-OFF karne ke kaam aata hai.",
-            "Start Proximity"
+            "Start Proximity", proxBadgeView
         ) { toggleHardwareSensor("proximity", Sensor.TYPE_PROXIMITY) }
 
+        lightBar = BarGaugeView(this, "#FBBF24")
         addSensorCard(
             container, "light", "Ambient Light Sensor (Lux)",
             "Kaam: Aas-paas ki roshni (Lux) naap kar auto-brightness adjust karne ke kaam aata hai.",
-            "Start Light"
+            "Start Light", lightBar, 36
         ) { toggleHardwareSensor("light", Sensor.TYPE_LIGHT) }
-
-        addSensorCard(
-            container, "pedometer", "Pedometer (Step Counter)",
-            "Kaam: Chalne par aapke kadam (steps) count karta hai.",
-            "Start Steps"
-        ) { toggleHardwareSensor("pedometer", Sensor.TYPE_STEP_COUNTER) }
 
         addSensorCard(
             container, "gps", "GPS, Speed & Altitude",
@@ -148,10 +186,11 @@ class MainActivity : AppCompatActivity(), SensorEventListener, LocationListener 
             "Start GPS"
         ) { toggleGps() }
 
+        micBar = BarGaugeView(this, "#F472B6")
         addSensorCard(
             container, "mic", "Sound / Decibel Meter (Mic)",
             "Kaam: Aas-paas ke shor ko Decibels (dB) mein measure karta hai.",
-            "Start Mic"
+            "Start Mic", micBar, 36
         ) { toggleMic() }
 
         addSensorCard(
@@ -166,10 +205,11 @@ class MainActivity : AppCompatActivity(), SensorEventListener, LocationListener 
             "Test Vibrate"
         ) { triggerVibrate() }
 
+        batteryBar = BarGaugeView(this, "#84CC16")
         addSensorCard(
             container, "battery", "Battery & Power Monitor",
             "Kaam: Battery percentage aur charging status dikhata hai.",
-            "Check Battery"
+            "Check Battery", batteryBar, 36
         ) { updateBatteryInfo() }
 
         addSensorCard(
@@ -185,12 +225,30 @@ class MainActivity : AppCompatActivity(), SensorEventListener, LocationListener 
         updateNetworkInfo()
     }
 
+    private fun makeBarRow(label: String, bar: BarGaugeView): LinearLayout {
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, 6, 0, 10)
+            val tv = TextView(this@MainActivity).apply {
+                text = label
+                textSize = 11f
+                setTextColor(Color.parseColor("#94A3B8"))
+                setPadding(0, 0, 0, 6)
+            }
+            bar.layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 24)
+            addView(tv)
+            addView(bar)
+        }
+    }
+
     private fun addSensorCard(
         parent: LinearLayout,
         key: String,
         titleText: String,
         descText: String,
         btnLabel: String,
+        visualView: View? = null,
+        visualHeightPx: Int = LinearLayout.LayoutParams.WRAP_CONTENT,
         onClick: () -> Unit
     ) {
         val card = LinearLayout(this).apply {
@@ -217,6 +275,20 @@ class MainActivity : AppCompatActivity(), SensorEventListener, LocationListener 
             setTextColor(Color.parseColor("#CBD5E1"))
             setPadding(0, 8, 0, 14)
         }
+
+        card.addView(header)
+        card.addView(desc)
+
+        if (visualView != null) {
+            val vlp = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                visualHeightPx
+            )
+            vlp.setMargins(0, 4, 0, 16)
+            visualView.layoutParams = vlp
+            card.addView(visualView)
+        }
+
         val valueTv = TextView(this).apply {
             text = "Status: Inactive"
             textSize = 14f
@@ -238,8 +310,6 @@ class MainActivity : AppCompatActivity(), SensorEventListener, LocationListener 
         actionButtons[key] = btn
         activeStates[key] = false
 
-        card.addView(header)
-        card.addView(desc)
         card.addView(valueTv)
         card.addView(btn)
         parent.addView(card)
@@ -259,26 +329,18 @@ class MainActivity : AppCompatActivity(), SensorEventListener, LocationListener 
     }
 
     private fun toggleHardwareSensor(key: String, vararg types: Int) {
-        val currentlyActive = activeStates[key] == true
-        if (currentlyActive) {
+        if (activeStates[key] == true) {
             setButtonColor(key, false, "Stopped")
             valueViews[key]?.text = "Status: Stopped"
             refreshSensorRegistrations()
             return
         }
-
-        var available = false
-        for (t in types) {
-            if (sensorManager.getDefaultSensor(t) != null) {
-                available = true
-            }
-        }
+        val available = types.any { sensorManager.getDefaultSensor(it) != null }
         if (!available) {
             valueViews[key]?.text = "Hardware sensor not found on this device"
             setButtonColor(key, false, "Unavailable")
             return
         }
-
         setButtonColor(key, true, "Active (Live)")
         refreshSensorRegistrations()
     }
@@ -294,8 +356,10 @@ class MainActivity : AppCompatActivity(), SensorEventListener, LocationListener 
         if (activeStates["gyro"] == true) neededTypes.add(Sensor.TYPE_GYROSCOPE)
         if (activeStates["proximity"] == true) neededTypes.add(Sensor.TYPE_PROXIMITY)
         if (activeStates["light"] == true) neededTypes.add(Sensor.TYPE_LIGHT)
-        if (activeStates["pedometer"] == true) neededTypes.add(Sensor.TYPE_STEP_COUNTER)
-
+        if (activeStates["pedometer"] == true) {
+            neededTypes.add(Sensor.TYPE_STEP_COUNTER)
+            neededTypes.add(Sensor.TYPE_ACCELEROMETER)
+        }
         for (type in neededTypes) {
             sensorManager.getDefaultSensor(type)?.let {
                 sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_UI)
@@ -308,11 +372,23 @@ class MainActivity : AppCompatActivity(), SensorEventListener, LocationListener 
             Sensor.TYPE_ACCELEROMETER -> {
                 System.arraycopy(event.values, 0, accelValues, 0, 3)
                 hasAccel = true
+                val ax = event.values[0]
+                val ay = event.values[1]
+                val az = event.values[2]
                 if (activeStates["level"] == true) {
-                    valueViews["level"]?.text = String.format(
-                        "X: %.2f  Y: %.2f  Z: %.2f m/s²",
-                        event.values[0], event.values[1], event.values[2]
-                    )
+                    val pitch = Math.toDegrees(atan2(ay.toDouble(), az.toDouble())).toFloat()
+                    val roll = Math.toDegrees(atan2(-ax.toDouble(), sqrt((ay * ay + az * az).toDouble()))).toFloat()
+                    bubbleLevelView.updateTilt(roll, pitch)
+                    valueViews["level"]?.text = String.format("Pitch: %.1f° | Roll: %.1f°", pitch, roll)
+                }
+                if (activeStates["pedometer"] == true) {
+                    val mag = sqrt(ax * ax + ay * ay + az * az)
+                    val now = System.currentTimeMillis()
+                    if (mag > 12.2f && now - lastStepMs > 380L) {
+                        accelSteps++
+                        lastStepMs = now
+                        valueViews["pedometer"]?.text = String.format("Steps: %d | Force: %.2f g", accelSteps, mag / 9.81f)
+                    }
                 }
                 if (activeStates["compass"] == true && hasMagnet) updateCompassHeading()
             }
@@ -324,30 +400,35 @@ class MainActivity : AppCompatActivity(), SensorEventListener, LocationListener 
             Sensor.TYPE_GYROSCOPE -> {
                 if (activeStates["gyro"] == true) {
                     val deg = 57.2958f
-                    valueViews["gyro"]?.text = String.format(
-                        "Spin X: %.1f°/s  Y: %.1f°/s  Z: %.1f°/s",
-                        abs(event.values[0] * deg),
-                        abs(event.values[1] * deg),
-                        abs(event.values[2] * deg)
-                    )
+                    val gx = abs(event.values[0] * deg)
+                    val gy = abs(event.values[1] * deg)
+                    val gz = abs(event.values[2] * deg)
+                    gyroXBar.setFraction(gx / 250f)
+                    gyroYBar.setFraction(gy / 250f)
+                    gyroZBar.setFraction(gz / 250f)
+                    valueViews["gyro"]?.text = String.format("X: %.1f°/s  Y: %.1f°/s  Z: %.1f°/s", gx, gy, gz)
                 }
             }
             Sensor.TYPE_PROXIMITY -> {
                 if (activeStates["proximity"] == true) {
                     val dist = event.values[0]
-                    val maxRange = event.sensor.maximumRange
-                    val status = if (dist < maxRange) "NEAR" else "FAR"
-                    valueViews["proximity"]?.text = String.format("%s (%.1f cm)", status, dist)
+                    val near = dist < event.sensor.maximumRange
+                    proxBadgeView.text = if (near) "NEAR (Object Detected)" else "FAR (Clear)"
+                    proxBadgeView.background = pillDrawable(if (near) "#EF4444" else "#10B981")
+                    valueViews["proximity"]?.text = String.format("Distance: %.1f cm", dist)
                 }
             }
             Sensor.TYPE_LIGHT -> {
                 if (activeStates["light"] == true) {
-                    valueViews["light"]?.text = String.format("%.0f Lux", event.values[0])
+                    val lux = event.values[0]
+                    val frac = if (lux > 1f) (log10(lux.toDouble()) / 4.5).toFloat() else 0f
+                    lightBar.setFraction(frac)
+                    valueViews["light"]?.text = String.format("%.0f Lux", lux)
                 }
             }
             Sensor.TYPE_STEP_COUNTER -> {
                 if (activeStates["pedometer"] == true) {
-                    valueViews["pedometer"]?.text = String.format("Total Steps: %.0f", event.values[0])
+                    valueViews["pedometer"]?.text = String.format("Hardware Steps: %.0f", event.values[0])
                 }
             }
         }
@@ -361,10 +442,11 @@ class MainActivity : AppCompatActivity(), SensorEventListener, LocationListener 
         if (SensorManager.getRotationMatrix(r, i, accelValues, magnetValues)) {
             val orientation = FloatArray(3)
             SensorManager.getOrientation(r, orientation)
-            val deg = ((Math.toDegrees(orientation[0].toDouble()) + 360) % 360).toInt()
+            val deg = ((Math.toDegrees(orientation[0].toDouble()) + 360) % 360).toFloat()
             val dirs = arrayOf("N", "NE", "E", "SE", "S", "SW", "W", "NW")
-            val dir = dirs[((deg + 22) / 45) % 8]
-            valueViews["compass"]?.text = "Heading: $deg° ($dir)"
+            val dir = dirs[((deg.toInt() + 22) / 45) % 8]
+            compassView.updateHeading(deg)
+            valueViews["compass"]?.text = String.format("Heading: %.0f° (%s)", deg, dir)
         }
     }
 
@@ -431,10 +513,11 @@ class MainActivity : AppCompatActivity(), SensorEventListener, LocationListener 
                     val rms = sqrt(sumSq / read)
                     val db = if (rms > 1.0) (20 * log10(rms)).toInt() else 0
                     runOnUiThread {
+                        micBar.setFraction(db / 95f)
                         valueViews["mic"]?.text = "Sound Level: ~$db dB"
                     }
                 }
-                Thread.sleep(150)
+                Thread.sleep(120)
             }
         }
     }
@@ -471,6 +554,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener, LocationListener 
         val charging = status == BatteryManager.BATTERY_STATUS_CHARGING ||
             status == BatteryManager.BATTERY_STATUS_FULL
         val pct = if (level >= 0) (level * 100) / scale else 0
+        batteryBar.setFraction(pct / 100f)
         valueViews["battery"]?.text = "Battery: $pct% (${if (charging) "Charging" else "On Battery"})"
         setButtonColor("battery", true, "Battery Live")
     }
@@ -535,5 +619,144 @@ class MainActivity : AppCompatActivity(), SensorEventListener, LocationListener 
     private fun pillDrawable(hex: String): GradientDrawable = GradientDrawable().apply {
         setColor(Color.parseColor(hex))
         cornerRadius = 20f
+    }
+}
+
+class CompassView(context: Context) : View(context) {
+    private var heading = 0f
+    private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#38BDF8")
+        style = Paint.Style.STROKE
+        strokeWidth = 6f
+    }
+    private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#0F172A")
+        style = Paint.Style.FILL
+    }
+    private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        textSize = 34f
+        textAlign = Paint.Align.CENTER
+        typeface = Typeface.DEFAULT_BOLD
+    }
+    private val northPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#F43F5E")
+        style = Paint.Style.FILL
+    }
+    private val southPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#CBD5E1")
+        style = Paint.Style.FILL
+    }
+
+    fun updateHeading(deg: Float) {
+        heading = deg
+        invalidate()
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        val cx = width / 2f
+        val cy = height / 2f
+        val r = min(cx, cy) - 16f
+        canvas.drawCircle(cx, cy, r, bgPaint)
+        canvas.drawCircle(cx, cy, r, ringPaint)
+
+        canvas.save()
+        canvas.rotate(-heading, cx, cy)
+        textPaint.color = Color.parseColor("#F43F5E")
+        canvas.drawText("N", cx, cy - r + 42f, textPaint)
+        textPaint.color = Color.parseColor("#94A3B8")
+        canvas.drawText("S", cx, cy + r - 18f, textPaint)
+        canvas.drawText("E", cx + r - 28f, cy + 12f, textPaint)
+        canvas.drawText("W", cx - r + 28f, cy + 12f, textPaint)
+
+        val northPath = Path().apply {
+            moveTo(cx, cy - r * 0.58f)
+            lineTo(cx - 16f, cy)
+            lineTo(cx + 16f, cy)
+            close()
+        }
+        val southPath = Path().apply {
+            moveTo(cx, cy + r * 0.58f)
+            lineTo(cx - 16f, cy)
+            lineTo(cx + 16f, cy)
+            close()
+        }
+        canvas.drawPath(northPath, northPaint)
+        canvas.drawPath(southPath, southPaint)
+        canvas.restore()
+
+        canvas.drawCircle(cx, cy, 10f, ringPaint)
+    }
+}
+
+class BubbleLevelView(context: Context) : View(context) {
+    private var roll = 0f
+    private var pitch = 0f
+    private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#0F172A")
+        style = Paint.Style.FILL
+    }
+    private val linePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#334155")
+        style = Paint.Style.STROKE
+        strokeWidth = 3f
+    }
+    private val bubblePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#38BDF8")
+        style = Paint.Style.FILL
+    }
+
+    fun updateTilt(r: Float, p: Float) {
+        roll = r
+        pitch = p
+        invalidate()
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        val cx = width / 2f
+        val cy = height / 2f
+        val rad = min(cx, cy) - 14f
+        canvas.drawCircle(cx, cy, rad, bgPaint)
+        canvas.drawCircle(cx, cy, rad, linePaint)
+        canvas.drawCircle(cx, cy, 32f, linePaint)
+        canvas.drawLine(cx - rad, cy, cx + rad, cy, linePaint)
+        canvas.drawLine(cx, cy - rad, cx, cy + rad, linePaint)
+
+        val maxOff = rad - 28f
+        val bx = cx + max(-maxOff, min(maxOff, (roll / 45f) * maxOff))
+        val by = cy + max(-maxOff, min(maxOff, (pitch / 45f) * maxOff))
+        val isFlat = abs(roll) < 2f && abs(pitch) < 2f
+        bubblePaint.color = Color.parseColor(if (isFlat) "#10B981" else "#38BDF8")
+        canvas.drawCircle(bx, by, 24f, bubblePaint)
+    }
+}
+
+class BarGaugeView(context: Context, fillHex: String) : View(context) {
+    private var fraction = 0f
+    private val trackPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#1E293B")
+        style = Paint.Style.FILL
+    }
+    private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor(fillHex)
+        style = Paint.Style.FILL
+    }
+
+    fun setFraction(f: Float) {
+        fraction = max(0f, min(1f, f))
+        invalidate()
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        val h = height.toFloat()
+        val w = width.toFloat()
+        val r = h / 2f
+        canvas.drawRoundRect(0f, 0f, w, h, r, r, trackPaint)
+        if (fraction > 0.01f) {
+            canvas.drawRoundRect(0f, 0f, max(h, w * fraction), h, r, r, fillPaint)
+        }
     }
 }
